@@ -8,6 +8,7 @@ import time
 
 import jax
 import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 import torch
 
@@ -473,9 +474,18 @@ class TorchDataLoader:
 
 def _collate_fn(items):
     """Collate the batch elements into batched numpy arrays."""
-    # Make sure to convert to numpy arrays before stacking since some of the incoming elements
-    # may be JAX arrays.
-    return jax.tree.map(lambda *xs: np.stack([np.asarray(x) for x in xs], axis=0), *items)
+    # Convert to numpy before stacking (some incoming elements may be JAX arrays). The dataset
+    # emits float64 feature banks (~740MB/batch), which makes the worker->main pickle the
+    # training bottleneck. Downcast on the way out: the large memory banks go to bfloat16 (the
+    # model casts them to bf16 anyway, so this is lossless w.r.t. the model), while small arrays
+    # (actions/state/prompt) stay float32 to preserve loss-target precision.
+    def stack(*xs):
+        arr = np.stack([np.asarray(x) for x in xs], axis=0)
+        if arr.dtype == np.float64:
+            arr = arr.astype(ml_dtypes.bfloat16 if arr.size > 1_000_000 else np.float32)
+        return arr
+
+    return jax.tree.map(stack, *items)
 
 
 def _worker_init_fn(worker_id: int) -> None:
