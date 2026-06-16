@@ -465,25 +465,62 @@ class TorchDataLoader:
                 except StopIteration:
                     break  # We've exhausted the dataset. Create a new iterator and start over.
                 num_items += 1
-                # For JAX, convert to sharded arrays; for PyTorch, return torch tensors
+                # When torch-sharing is on, batches arrive as torch tensors so the worker->main
+                # handoff uses shared memory (fd passing) instead of pickling the ~190MB batch by
+                # value; otherwise they are already numpy (bf16) and pass through unchanged.
                 if self._sharding is not None:
-                    yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
+                    yield jax.tree.map(
+                        lambda x: jax.make_array_from_process_local_data(self._sharding, _leaf_to_numpy(x)),
+                        batch,
+                    )
                 else:
-                    yield jax.tree.map(torch.as_tensor, batch)
+                    yield batch
+
+
+def _shm_supports_sharing() -> bool:
+    # torch shared-memory transport stages each batch in /dev/shm; a default Docker container caps
+    # it at 64MB, which would crash. Fall back to numpy collate there. Require >=1GiB free.
+    try:
+        st = os.statvfs("/dev/shm")
+        return st.f_bavail * st.f_frsize >= 1 << 30
+    except OSError:
+        return False
+
+
+_USE_TORCH_SHARING = _shm_supports_sharing()
+
+
+def _leaf_to_numpy(x):
+    # torch-sharing path: ``.numpy()`` is zero-copy; bfloat16 has no native numpy dtype so bitcast
+    # through uint16. Fallback path already yields numpy arrays, so pass those through.
+    if isinstance(x, torch.Tensor):
+        if x.dtype == torch.bfloat16:
+            return x.view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
+        return x.numpy()
+    return x
 
 
 def _collate_fn(items):
-    """Collate the batch elements into batched numpy arrays."""
-    # Convert to numpy before stacking (some incoming elements may be JAX arrays). The dataset
-    # emits float64 feature banks (~740MB/batch), which makes the worker->main pickle the
-    # training bottleneck. Downcast on the way out: the large memory banks go to bfloat16 (the
-    # model casts them to bf16 anyway, so this is lossless w.r.t. the model), while small arrays
-    # (actions/state/prompt) stay float32 to preserve loss-target precision.
+    """Collate the batch elements into a batched array.
+
+    The dataset emits float64 feature banks (~740MB/batch); pickling that worker->main every step
+    is the training bottleneck. We downcast on the way out -- the large memory banks go to bfloat16
+    (the model casts them to bf16 anyway, lossless w.r.t. the model), small arrays
+    (actions/state/prompt) stay float32 for loss-target precision. When /dev/shm is large enough we
+    also return torch tensors so PyTorch hands them to the main process via shared memory instead of
+    by-value pickle; otherwise (e.g. a small-/dev/shm container) we fall back to numpy bf16 arrays.
+    """
+
     def stack(*xs):
-        arr = np.stack([np.asarray(x) for x in xs], axis=0)
+        arr = np.ascontiguousarray(np.stack([np.asarray(x) for x in xs], axis=0))
         if arr.dtype == np.float64:
             arr = arr.astype(ml_dtypes.bfloat16 if arr.size > 1_000_000 else np.float32)
-        return arr
+        if not _USE_TORCH_SHARING:
+            return arr
+        if arr.dtype == ml_dtypes.bfloat16:
+            # torch.from_numpy rejects ml_dtypes.bfloat16; bitcast through uint16.
+            return torch.from_numpy(arr.view(np.uint16)).view(torch.bfloat16)
+        return torch.from_numpy(arr)
 
     return jax.tree.map(stack, *items)
 
